@@ -186,6 +186,15 @@ function buildAuthState() {
       httpOnly: true,
       secure: true,
       sameSite: 'Lax',
+    }, {
+      name: 'acl_consent',
+      value: JSON.stringify({ necessary: true, analytics: true, ads: true }),
+      domain: 'aclclouds.com',
+      path: '/',
+      expires: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+      httpOnly: false,
+      secure: false,
+      sameSite: 'Lax',
     }],
     origins: [],
   };
@@ -195,16 +204,46 @@ function buildAuthState() {
 
 const REMEMBER_COOKIE = 'remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d';
 
-/** 原生 https GET JSON（只带 remember_web，session 认证；不开浏览器） */
-function httpsGetJson(pathname, ms = 20000) {
+/** 原生 https GET，返回状态码/set-cookie（用于预热会话，不开浏览器） */
+function httpsGetRaw(url, headers, ms = 20000) {
   return new Promise((resolve) => {
-    const headers = {
-      'User-Agent': CFG.ua,
-      Accept: 'application/json, text/plain, */*',
-      'Accept-Language': 'fr-FR,fr;q=0.9',
-      'X-Requested-With': 'XMLHttpRequest',
-    };
-    headers.Cookie = `${REMEMBER_COOKIE}=${CFG.cookieValue}`;
+    const u = new URL(url);
+    const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method: 'GET', headers, timeout: ms }, (r) => {
+      let buf = '';
+      r.on('data', (c) => (buf += c));
+      r.on('end', () => resolve({ statusCode: r.statusCode, headers: r.headers, body: buf }));
+    });
+    req.on('error', (e) => resolve({ error: e.message }));
+    req.on('timeout', () => { req.destroy(); resolve({ error: 'timeout' }); });
+    req.end();
+  });
+}
+
+/** 把 Set-Cookie 头解析成 name->value */
+function cookieMapFromSetCookie(setCookie) {
+  const map = {};
+  for (const line of (Array.isArray(setCookie) ? setCookie : (setCookie ? [setCookie] : []))) {
+    const pair = String(line).split(';')[0];
+    const i = pair.indexOf('=');
+    if (i > 0) map[pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
+  }
+  return map;
+}
+
+/** 原生 https GET JSON（带会话/XSRF cookie；不开浏览器） */
+function httpsGetJson(pathname, cookieHeader, ms = 20000) {
+  const headers = {
+    'User-Agent': CFG.ua,
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'fr-FR,fr;q=0.9',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  headers.Cookie = cookieHeader || `${REMEMBER_COOKIE}=${CFG.cookieValue}`;
+  const m = /(?:^|;\s*)XSRF-TOKEN=([^;]+)/.exec(cookieHeader || '');
+  if (m) {
+    try { headers['X-XSRF-TOKEN'] = decodeURIComponent(m[1]); } catch { headers['X-XSRF-TOKEN'] = m[1]; }
+  }
+  return new Promise((resolve) => {
     const req = https.request({ hostname: 'aclclouds.com', path: pathname, method: 'GET', headers, timeout: ms }, (r) => {
       let buf = '';
       r.on('data', (c) => (buf += c));
@@ -227,7 +266,23 @@ function httpsGetJson(pathname, ms = 20000) {
  */
 async function apiRenewProbe(id) {
   if (!CFG.cookieValue) return { ok: false, reason: '无 COOKIE_VALUE' };
-  const r = await httpsGetJson(`/api/client/hosting/apps/${encodeURIComponent(id)}`);
+  let cookieHeader = `${REMEMBER_COOKIE}=${CFG.cookieValue}`;
+  try {
+    const warm = await httpsGetRaw('https://aclclouds.com/dashboard', {
+      'User-Agent': CFG.ua,
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'fr-FR,fr;q=0.9',
+      Cookie: cookieHeader,
+    });
+    if (warm && warm.headers) {
+      const c = cookieMapFromSetCookie(warm.headers['set-cookie']);
+      const parts = [`${REMEMBER_COOKIE}=${CFG.cookieValue}`];
+      if (c['__Host-aclclouds_session']) parts.push(`__Host-aclclouds_session=${c['__Host-aclclouds_session']}`);
+      if (c['XSRF-TOKEN']) parts.push(`XSRF-TOKEN=${c['XSRF-TOKEN']}`);
+      cookieHeader = parts.join('; ');
+    }
+  } catch { /* warm-up failed, fall back to remember_web only */ }
+  const r = await httpsGetJson(`/api/client/hosting/apps/${encodeURIComponent(id)}`, cookieHeader);
   if (!r.ok) return r;
   const a = (r.json && (r.json.attributes || (r.json.data && r.json.data.attributes))) || r.json || {};
   const renewsAt = a.renews_at || a.expires_at || '';
@@ -250,16 +305,50 @@ async function isLoggedIn(page) {
   } catch { return false; }
 }
 
-/** 读页面到期信息：优先已知 class，兜底按多语言文案抓正文（en：Time remaining / fr：Temps restant） */
+/** Dismiss the cookie-consent banner so it cannot be mistaken for the renew confirm dialog. */
+async function dismissCookieConsent(page) {
+  const labels = ['Accept all', 'Accept All', 'Tout accepter', 'Accepter tout', 'Reject all', 'Reject All', 'Tout refuser', 'Refuser tout', '接受全部', '全部接受', '拒绝全部'];
+  for (const t of labels) {
+    try {
+      const el = page.getByRole('button', { name: new RegExp(`^${t}$`, 'i') }).first();
+      if (await el.isVisible({ timeout: 700 }).catch(() => false)) {
+        await el.click({ timeout: 4000 });
+        log(`🍪 已关闭 Cookie 弹窗: [${t}]`);
+        await sleep(600);
+        return true;
+      }
+    } catch { /* next */ }
+  }
+  return clickByText(page, labels, { timeout: 800 }).catch(() => false);
+}
+
+/** Read expiry info. New UI: div.srv-hp-row--expiry / section.hp-renew-banner. */
 async function readExpiry(page) {
   const txt = await page.evaluate(() => {
-    for (const s of ['.srv-expiry-text', '.srv-expiry', '[class*="expiry"]', '[class*="expiration"]']) {
-      const el = document.querySelector(s);
-      if (el && el.innerText && el.innerText.trim()) return el.innerText.trim().split('\n')[0].slice(0, 80);
+    const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+    const selectors = [
+      'div.srv-hp-row--expiry', '[class*="srv-hp-row--expiry"]',
+      'section.hp-renew-banner', '[data-renewal-banner="true"]',
+      '.srv-expiry-text', '.srv-expiry', '[class*="expiry"]', '[class*="expiration"]',
+    ];
+    for (const s of selectors) {
+      let els = [];
+      try { els = Array.from(document.querySelectorAll(s)); } catch { els = []; }
+      for (const el of els) {
+        const t = clean(el.innerText);
+        if (!t) continue;
+        const rel = t.match(/(?:Time remaining|Temps restant|剩余时间)[^\n]{0,40}/i);
+        if (rel) return clean(rel[0]).slice(0, 100);
+        const near = t.match(/\d+\s*[a-zà-ÿ]?\s*\d+\s*[a-zà-ÿ]?/i);
+        if (near) return clean(near[0]).slice(0, 40);
+        return t.slice(0, 100);
+      }
     }
     const body = document.body.innerText || '';
-    const m = body.match(/(?:Time remaining|Temps restant)[^\n]{0,40}/i);
-    return m ? m[0].trim() : '';
+    const m = body.match(/(?:Time remaining|Temps restant|剩余时间)[^\n]{0,40}/i);
+    if (m) return clean(m[0]);
+    const fallback = body.match(/\d+\s*[a-zà-ÿ]?\s*\d+\s*[a-zà-ÿ]?/i);
+    return fallback ? clean(fallback[0]).slice(0, 40) : '';
   }).catch(() => '');
   return txt || '?';
 }
@@ -338,6 +427,11 @@ async function renewOneServer(context, url, idx, total) {
       return result;
     }
 
+    await dismissCookieConsent(page);
+    try {
+      await page.locator('div.srv-hp-row--expiry, section.hp-renew-banner, section.srv-hp-card').first().waitFor({ state: 'visible', timeout: 10000 });
+    } catch { /* older layout */ }
+
     // 从页面读到期时间（多语言：en "Time remaining" / fr "Temps restant"）
     result.before = await readExpiry(page);
     log(`⏱️ 页面到期信息: ${result.before}`);
@@ -370,54 +464,69 @@ async function renewOneServer(context, url, idx, total) {
     }
     await sleep(2000);
 
-    // 确认弹窗（Anti-bot confirmation + Cap.js）：必须点 cap-widget，点 Confirm/Yes 无效
-    const modal = page.locator('[role="dialog"], div.modal.show, .modal, [class*="modal"]').last();
+    // 确认弹窗：优先 srv-modal / role=dialog，排除 Cookie 同意框
+    let modal = null;
+    for (const sel of ['div.srv-modal', '[class*="srv-modal"]', '[role="dialog"]']) {
+      const loc = page.locator(sel).last();
+      try {
+        await loc.waitFor({ state: 'visible', timeout: 4000 });
+        const sig = `${(await loc.getAttribute('class').catch(() => '')) || ''} ${(await loc.getAttribute('id').catch(() => '')) || ''}`;
+        if (/cookie|consent|gdpr/i.test(sig)) continue;
+        modal = loc;
+        break;
+      } catch { /* next */ }
+    }
     let capClicked = false;
-    try {
-      await modal.waitFor({ state: 'visible', timeout: 8000 });
-      log('🪟 已探测到确认弹窗');
-      let btns = [];
+    if (modal) {
       try {
-        btns = await modal.locator('button, a, [role="button"], input[type="submit"]').all();
-      } catch { /* ignore */ }
-      const labels = [];
-      for (const b of btns) {
+        log('🪟 已探测到确认弹窗');
+        await dismissCookieConsent(page);
+        let btns = [];
         try {
-          if (await b.isVisible({ timeout: 500 })) {
-            const t = ((await b.innerText().catch(() => '')) || (await b.getAttribute('value').catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-            if (t) labels.push(t);
-          }
+          btns = await modal.locator('button, a, [role="button"], input[type="submit"]').all();
         } catch { /* ignore */ }
-      }
-      // cap-widget 是自定义元素，不在上面的 button/a 选择器里，单独枚举
-      try {
-        const capCount = await modal.locator('cap-widget, .auth-cap-widget').count();
-        if (capCount) labels.push("Verify you're human", 'Cap');
-      } catch { /* ignore */ }
-      log(`📝 弹窗按钮: ${labels.length ? JSON.stringify(labels) : '（空）'}`);
-      await safeShot(page, `server-${idx}-modal.png`);
-      // 优先点 cap-widget（录制选择器 div.auth-cap-widget > cap-widget）
-      for (const c of [modal.locator('cap-widget').first(), page.locator('.auth-cap-widget cap-widget').first(), page.locator('cap-widget').first()]) {
+        const labels = [];
+        for (const b of btns) {
+          try {
+            if (await b.isVisible({ timeout: 500 })) {
+              const t = ((await b.innerText().catch(() => '')) || (await b.getAttribute('value').catch(() => '')) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+              if (t && !/cookie|consent|accept all|reject all|accepter|refuser/i.test(t)) labels.push(t);
+            }
+          } catch { /* ignore */ }
+        }
+        // cap-widget 是自定义元素，不在上面的 button/a 选择器里，单独枚举
         try {
-          await c.waitFor({ state: 'visible', timeout: 3000 });
-          await c.click({ timeout: 8000 });
-          capClicked = true;
-          log('👆 已点击 cap-widget，等待解算…');
-          break;
-        } catch { /* 换下一个候选 */ }
-      }
-      if (!capClicked) capClicked = await clickByText(modal, ["Verify you're human", 'Verify'], { timeout: 1500 });
-      if (capClicked) {
-        // Cap 解算约6s（录制 8.2s→13.8s），等 Solved 文案最多30s；等不到也继续
-        try {
-          await page.getByText("You're human", { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
-          log('✅ Cap 已解算 (You\'re human)');
-        } catch { log('ℹ️ 未探测到 Solved 文案，继续'); }
-      } else {
-        const ok = await clickByText(modal, ['Renew', 'Confirm', 'Yes', 'Continue', 'Submit', 'OK', 'Renouveler', 'Confirmer'], { timeout: 1200 });
-        if (!ok) await clickByText(page.locator('body'), ['Confirm', 'Yes', 'OK', 'Confirmer'], { timeout: 1000 }).catch(() => false);
-      }
-    } catch { log('ℹ️ 无独立确认弹窗，继续'); }
+          const capCount = await modal.locator('cap-widget, .auth-cap-widget').count();
+          if (capCount) labels.push("Verify you're human", 'Cap');
+        } catch { /* ignore */ }
+        log(`📝 弹窗按钮: ${labels.length ? JSON.stringify(labels) : '（空）'}`);
+        await safeShot(page, `server-${idx}-modal.png`);
+        // 优先点 cap-widget（录制选择器 div.auth-cap-widget > cap-widget）
+        for (const c of [modal.locator('cap-widget').first(), page.locator('.auth-cap-widget cap-widget').first(), page.locator('cap-widget').first()]) {
+          try {
+            await c.waitFor({ state: 'visible', timeout: 3000 });
+            await c.click({ timeout: 8000 });
+            capClicked = true;
+            log('👆 已点击 cap-widget，等待解算…');
+            break;
+          } catch { /* 换下一个候选 */ }
+        }
+        if (!capClicked) capClicked = await clickByText(modal, ["Verify you're human", 'Verify'], { timeout: 1500 });
+        if (capClicked) {
+          // Cap 解算约6s（录制 8.2s→13.8s），等 Solved 文案最多30s；等不到也继续
+          try {
+            await page.getByText("You're human", { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
+            log('✅ Cap 已解算 (You\'re human)');
+          } catch { log('ℹ️ 未探测到 Solved 文案，继续'); }
+        } else {
+          const ok = await clickByText(modal, ['Renew', 'Confirm', 'Yes', 'Continue', 'Submit', 'OK', 'Renouveler', 'Confirmer', 'Oui', 'Continuer'], { timeout: 1200 });
+          if (!ok) await clickByText(page.locator('body'), ['Confirm', 'Confirmer', 'Yes', 'Oui', 'Continue', 'Continuer', 'OK'], { timeout: 1000 }).catch(() => false);
+        }
+      } catch { log('ℹ️ 确认弹窗处理异常，继续'); }
+    } else {
+      // 新 UI 为点续期后直接生效，无需二次确认
+      log('ℹ️ 无独立确认弹窗，继续复核');
+    }
 
     // 读页面 alert 判结果
     const alert = await page.evaluate(() => {
@@ -438,7 +547,7 @@ async function renewOneServer(context, url, idx, total) {
     log(`🔍 复核: ${result.before} ➔ ${result.after}`);
     await safeShot(page, `server-${idx}-verify.png`);
 
-    const readOk = result.before !== '?' || result.after !== '?';
+    const readOk = result.before !== '?' && result.after !== '?';
     if (/renewed|success|extended|renouvel|prolong/i.test(low) || (readOk && result.before !== result.after)) {
       result.status = 'SUCCESS';
       result.note = alert || '页面到期信息已更新';

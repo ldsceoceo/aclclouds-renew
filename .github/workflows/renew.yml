@@ -76,22 +76,6 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: 🕒 更新时间戳
-        # 每次运行更新 time.txt，防止 6 个月无更新导致 GitHub 暂停 Actions
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          if git diff --cached --quiet; then
-            echo "No need to commit"
-          else
-            git commit -m "⏱️ Auto Update $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            # 远端可能有网页端/其他流水线的提交，先 rebase 再推，避免非快进被拒
-            git pull --rebase --autostash origin main || true
-            git push origin HEAD || { git pull --rebase --autostash origin main; git push origin HEAD; }
-          fi
-
       - name: 🧹 清理旧工作流记录
         if: always()
         uses: Mattraks/delete-workflow-runs@v2
