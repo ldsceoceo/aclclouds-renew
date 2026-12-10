@@ -67,13 +67,13 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: npm start
 
-      - name: ☁️ 上传截图与日志
+      - name: ☁️ 上传调试截图
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Aclclouds-Artifacts-${{ github.run_number }}
+          name: debug-screenshots
           path: screenshots/*.png
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: ignore
 
       - name: 🧹 清理旧工作流记录

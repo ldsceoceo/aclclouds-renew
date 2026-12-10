@@ -34,6 +34,7 @@ const CFG = {
   proxyUrl: env('PROXY_URL') || (env('IS_PROXY').toLowerCase() === 'true' ? env('PROXY_SERVER') : ''),
   headless: bool('HEADLESS', true),
   dryRun: bool('DRY_RUN', false),
+  verbose: bool('VERBOSE', false),
   timezone: env('TIMEZONE', 'Asia/Shanghai'),
   locale: env('LOCALE', 'fr-FR'),
   channel: env('BROWSER_CHANNEL'),
@@ -48,6 +49,7 @@ const CFG = {
 /** 北京时间（UTC+8，YYYY-MM-DD HH:mm:ss，不依赖 runner 时区；日志与 TG 统一使用） */
 const bjTime = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
 const log = (...a) => console.log(`[${bjTime()}]`, ...a);
+const dbg = (...a) => { if (CFG.verbose) console.log(`[${bjTime()}]`, ...a); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 当前出口 IP（直连裸请求；失败返回'获取失败'，不阻塞主流程） */
@@ -126,6 +128,21 @@ function maskEmail() {
   return e ? `${e.slice(0, 2)}****` : 'COOKIE_VALUE登录';
 }
 
+/** 服务器 ID 脱敏（保留前 8 位） */
+function maskServerId(id) {
+  const s = String(id || '');
+  return s.length > 8 ? `${s.slice(0, 8)}****` : `${s}****`;
+}
+
+/** ISO 时间 → 北京时间「YYYY年MM月DD日」 */
+function fmtCnDate(input) {
+  if (!input) return '';
+  const t = typeof input === 'number' ? input : Date.parse(input);
+  if (!Number.isFinite(t)) return '';
+  const d = new Date(t + 8 * 3600 * 1000);
+  return `${d.getUTCFullYear()}年${String(d.getUTCMonth() + 1).padStart(2, '0')}月${String(d.getUTCDate()).padStart(2, '0')}日`;
+}
+
 /** 原生 https 发 TG 通知（佬王风格：parse_mode HTML，直发无降级） */
 function sendTelegram(text) {
   return new Promise((resolve) => {
@@ -163,10 +180,10 @@ async function safeShot(page, name) {
     if (!fs.existsSync(CFG.shotDir)) fs.mkdirSync(CFG.shotDir, { recursive: true });
     const file = path.join(CFG.shotDir, name.endsWith('.png') ? name : `${name}.png`);
     await page.screenshot({ path: file, fullPage: false, timeout: 8000 });
-    log(`📸 截图: ${file}`);
+    dbg(`📸 截图: ${file}`);
     return file;
   } catch (e) {
-    log(`⚠️ 截图跳过: ${e.message}`);
+    dbg(`⚠️ 截图跳过: ${e.message}`);
     return null;
   }
 }
@@ -176,7 +193,7 @@ async function safeShot(page, name) {
 /** 由 COOKIE_VALUE 构建 Playwright storageState（remember_web cookie，自动补全其余会话 cookie） */
 function buildAuthState() {
   if (!CFG.cookieValue) return null;
-  log(`🍪 使用 COOKIE_VALUE（${CFG.cookieValue.length}字）注入 remember_web 登录态`);
+  dbg(`🍪 使用 COOKIE_VALUE（${CFG.cookieValue.length}字）注入 remember_web 登录态`);
   return {
     cookies: [{
       name: 'remember_web_59ba36addc2b2f9401580f014c7f58ea4e30989d',
@@ -288,11 +305,13 @@ async function apiRenewProbe(id) {
   const renewsAt = a.renews_at || a.expires_at || '';
   const plan = a.plan || {};
   const winDays = Number(plan.renew_window_days);
+  const renewDays = Number(plan.renew_days);
   const windowMs = (Number.isFinite(winDays) && winDays > 0 ? winDays : 2) * 86400e3;
   const t = Date.parse(renewsAt);
   if (!renewsAt || !Number.isFinite(t)) return { ok: false, reason: '无 renews_at' };
-  if (a.suspended === true) return { ok: true, due: false, expiresAt: renewsAt, reason: '已暂停' };
-  return { ok: true, due: t - Date.now() <= windowMs, expiresAt: renewsAt };
+  const cycle = Number.isFinite(renewDays) && renewDays > 0 ? renewDays : 4;
+  if (a.suspended === true) return { ok: true, due: false, expiresAt: renewsAt, renewDays: cycle, reason: '已暂停' };
+  return { ok: true, due: t - Date.now() <= windowMs, expiresAt: renewsAt, renewDays: cycle };
 }
 
 /* ============================== 浏览器续期 ============================== */
@@ -313,7 +332,7 @@ async function dismissCookieConsent(page) {
       const el = page.getByRole('button', { name: new RegExp(`^${t}$`, 'i') }).first();
       if (await el.isVisible({ timeout: 700 }).catch(() => false)) {
         await el.click({ timeout: 4000 });
-        log(`🍪 已关闭 Cookie 弹窗: [${t}]`);
+        dbg(`🍪 已关闭 Cookie 弹窗: [${t}]`);
         await sleep(600);
         return true;
       }
@@ -360,7 +379,7 @@ async function clickByText(scope, texts, opts = {}) {
       const el = scope.locator(`button:has-text("${t}"), a:has-text("${t}"), [role="button"]:has-text("${t}")`).first();
       if (await el.isVisible({ timeout: opts.timeout || 1500 })) {
         await el.click({ timeout: 5000 });
-        log(`👆 已点击: [${t}]`);
+        dbg(`👆 已点击: [${t}]`);
         return true;
       }
     } catch { /* next */ }
@@ -374,10 +393,10 @@ async function dumpState(context) {
     const file = path.join(CFG.shotDir, 'storage-state.json');
     const st = await context.storageState({ path: file });
     const s = JSON.stringify(st);
-    log(`💾 登录态已导出 ${file} (${s.length} bytes)`);
+    dbg(`💾 登录态已导出 ${file} (${s.length} bytes)`);
     return s;
   } catch (e) {
-    log(`⚠️ 导出登录态失败: ${e.message}`);
+    dbg(`⚠️ 导出登录态失败: ${e.message}`);
     return null;
   }
 }
@@ -402,7 +421,7 @@ async function updateGithubSecret(name, value) {
         { env: { ...process.env, GH_TOKEN: CFG.ghToken }, timeout: 60000 },
         (err, so, se) => (err ? reject(new Error(se || err.message)) : resolve(so)));
     });
-    log(`✅ 已回写 Secret: ${name}`);
+    dbg(`✅ 已回写 Secret: ${name}`);
     return true;
   } catch (e) {
     log(`⚠️ gh CLI 回写失败: ${String(e.message).slice(0, 200)}`);
@@ -410,10 +429,26 @@ async function updateGithubSecret(name, value) {
   }
 }
 
-async function renewOneServer(context, url, idx, total) {
+async function renewOneServer(context, url, idx, total, probe) {
   const page = await context.newPage();
   const id = serverIdOf(url);
-  const result = { idx, total, url, id, status: 'FAIL', before: null, after: null, note: '' };
+  const result = {
+    idx, total, url, id, status: 'FAIL', before: null, after: null, note: '',
+    beforeDate: '', afterDate: '', beforeIso: probe && probe.ok ? probe.expiresAt : '',
+  };
+  const shots = [];
+  let modalBuf = null;
+  const shot = async (name) => { const f = await safeShot(page, name); if (f) shots.push(f); return f; };
+  const flushModal = () => {
+    if (!modalBuf) return;
+    try {
+      if (!fs.existsSync(CFG.shotDir)) fs.mkdirSync(CFG.shotDir, { recursive: true });
+      const f = path.join(CFG.shotDir, `server-${idx}-modal.png`);
+      fs.writeFileSync(f, modalBuf);
+      shots.push(f);
+    } catch { /* ignore */ }
+    modalBuf = null;
+  };
   const t0 = Date.now();
   log(`\n──────── 服务器 [${idx}/${total}] ${id} ────────`);
 
@@ -423,7 +458,7 @@ async function renewOneServer(context, url, idx, total) {
 
     if (!(await isLoggedIn(page))) {
       result.note = '未登录/被重定向';
-      await safeShot(page, `server-${idx}-nologin.png`);
+      await shot(`server-${idx}-nologin.png`);
       return result;
     }
 
@@ -434,7 +469,8 @@ async function renewOneServer(context, url, idx, total) {
 
     // 从页面读到期时间（多语言：en "Time remaining" / fr "Temps restant"）
     result.before = await readExpiry(page);
-    log(`⏱️ 页面到期信息: ${result.before}`);
+    result.beforeDate = result.beforeDate || fmtCnDate(result.beforeIso);
+    log(`⏱️ 续期前到期: ${result.beforeDate || result.before}`);
 
     if (CFG.dryRun) { result.status = 'PENDING'; result.note = 'DRY_RUN 演练，未点击'; return result; }
     // 找续期按钮（泛匹配；录制时 can_renew=false 故无精确选择器）
@@ -444,7 +480,7 @@ async function renewOneServer(context, url, idx, total) {
     try {
       await btn.waitFor({ state: 'visible', timeout: 8000 });
       const label = (await btn.innerText().catch(() => 'Renew')).replace(/\s+/g, ' ').trim().slice(0, 60);
-      log(`🔘 续期按钮: [${label}]`);
+      dbg(`🔘 续期按钮: [${label}]`);
       await btn.click({ timeout: 8000 });
     } catch {
       hasBtn = await clickByText(page, ['Renew', 'Renew Server', 'Renew now', 'Renouveler', 'Renouveler le serveur'], { timeout: 1500 });
@@ -457,7 +493,7 @@ async function renewOneServer(context, url, idx, total) {
           return result;
         }
         result.note = '未找到 Renew 按钮（可能改版，需补录）';
-        await safeShot(page, `server-${idx}-norenew.png`);
+        await shot(`server-${idx}-norenew.png`);
         result.status = 'NO_BUTTON';
         return result;
       }
@@ -479,7 +515,7 @@ async function renewOneServer(context, url, idx, total) {
     let capClicked = false;
     if (modal) {
       try {
-        log('🪟 已探测到确认弹窗');
+        dbg('🪟 已探测到确认弹窗');
         await dismissCookieConsent(page);
         let btns = [];
         try {
@@ -499,15 +535,15 @@ async function renewOneServer(context, url, idx, total) {
           const capCount = await modal.locator('cap-widget, .auth-cap-widget').count();
           if (capCount) labels.push("Verify you're human", 'Cap');
         } catch { /* ignore */ }
-        log(`📝 弹窗按钮: ${labels.length ? JSON.stringify(labels) : '（空）'}`);
-        await safeShot(page, `server-${idx}-modal.png`);
+        dbg(`📝 弹窗按钮: ${labels.length ? JSON.stringify(labels) : '（空）'}`);
+        modalBuf = await page.screenshot({ timeout: 8000 }).catch(() => null);
         // 优先点 cap-widget（录制选择器 div.auth-cap-widget > cap-widget）
         for (const c of [modal.locator('cap-widget').first(), page.locator('.auth-cap-widget cap-widget').first(), page.locator('cap-widget').first()]) {
           try {
             await c.waitFor({ state: 'visible', timeout: 3000 });
             await c.click({ timeout: 8000 });
             capClicked = true;
-            log('👆 已点击 cap-widget，等待解算…');
+            dbg('👆 已点击 cap-widget，等待解算…');
             break;
           } catch { /* 换下一个候选 */ }
         }
@@ -516,16 +552,16 @@ async function renewOneServer(context, url, idx, total) {
           // Cap 解算约6s（录制 8.2s→13.8s），等 Solved 文案最多30s；等不到也继续
           try {
             await page.getByText("You're human", { exact: false }).first().waitFor({ state: 'visible', timeout: 30000 });
-            log('✅ Cap 已解算 (You\'re human)');
-          } catch { log('ℹ️ 未探测到 Solved 文案，继续'); }
+            dbg('✅ Cap 已解算 (You\'re human)');
+          } catch { dbg('ℹ️ 未探测到 Solved 文案，继续'); }
         } else {
           const ok = await clickByText(modal, ['Renew', 'Confirm', 'Yes', 'Continue', 'Submit', 'OK', 'Renouveler', 'Confirmer', 'Oui', 'Continuer'], { timeout: 1200 });
           if (!ok) await clickByText(page.locator('body'), ['Confirm', 'Confirmer', 'Yes', 'Oui', 'Continue', 'Continuer', 'OK'], { timeout: 1000 }).catch(() => false);
         }
-      } catch { log('ℹ️ 确认弹窗处理异常，继续'); }
+      } catch { dbg('ℹ️ 确认弹窗处理异常，继续'); }
     } else {
       // 新 UI 为点续期后直接生效，无需二次确认
-      log('ℹ️ 无独立确认弹窗，继续复核');
+      dbg('ℹ️ 无独立确认弹窗，继续复核');
     }
 
     // 读页面 alert 判结果
@@ -533,7 +569,7 @@ async function renewOneServer(context, url, idx, total) {
       const el = document.querySelector('div.alert');
       return el ? (el.innerText || '').trim().slice(0, 200) : '';
     }).catch(() => '');
-    if (alert) log(`📩 页面提示: ${alert}`);
+    if (alert) dbg(`📩 页面提示: ${alert}`);
     const low = alert.toLowerCase();
 
     // Cap 解算 + 前端自动重试 renew 需要时间，等页面提示出现或刷新页面读新到期时间
@@ -544,14 +580,24 @@ async function renewOneServer(context, url, idx, total) {
       await sleep(2500);
     } catch { /* ignore */ }
     result.after = await readExpiry(page);
-    log(`🔍 复核: ${result.before} ➔ ${result.after}`);
-    await safeShot(page, `server-${idx}-verify.png`);
+    log(`🔍 复核: ${result.beforeDate || result.before} ➔ ${result.after}`);
 
     const readOk = result.before !== '?' && result.after !== '?';
     if (/renewed|success|extended|renouvel|prolong/i.test(low) || (readOk && result.before !== result.after)) {
       result.status = 'SUCCESS';
       result.note = alert || '页面到期信息已更新';
-      log('🎉 续期成功');
+      let afterIso = '';
+      try {
+        const p2 = await apiRenewProbe(id);
+        if (p2.ok && p2.expiresAt) afterIso = p2.expiresAt;
+      } catch { /* ignore */ }
+      if (!afterIso && result.beforeIso) {
+        const base = Date.parse(result.beforeIso);
+        const days = (probe && probe.renewDays) || 4;
+        if (Number.isFinite(base)) afterIso = new Date(base + days * 86400e3).toISOString();
+      }
+      result.afterDate = fmtCnDate(afterIso);
+      log(`🎉 续期成功${result.afterDate ? `，新到期 ${result.afterDate}` : ''}`);
     } else if (/can't renew|unable|not yet|cooldown|too early|pas encore|impossible/i.test(low)) {
       result.status = 'PENDING';
       result.note = alert || '未到续期窗口';
@@ -560,20 +606,30 @@ async function renewOneServer(context, url, idx, total) {
       // 到期信息完全读不到（DOM 或语言不匹配）→ 无法复核，不误报失败
       result.status = 'UNKNOWN';
       result.note = '已点击续期，但页面未读到到期信息，请人工确认';
+      flushModal();
+      await shot(`server-${idx}-verify.png`);
       log('❓ 已点击续期，未能确认（到期信息读取失败）');
     } else {
       result.status = 'FAIL';
       result.note = alert ? `点击完成但未确认: ${alert}` : '点击完成但页面到期信息未变化';
-      await safeShot(page, `server-${idx}-fail.png`);
+      flushModal();
+      await shot(`server-${idx}-verify.png`);
       log('❌ 未能确认续期成功');
     }
   } catch (e) {
     result.note = (result.note || '') + ` 异常: ${String(e.message).slice(0, 120)}`;
-    await safeShot(page, `server-${idx}-error.png`);
+    flushModal();
+    await shot(`server-${idx}-error.png`);
     log(`❌ 处理异常: ${e.message}`);
   } finally {
     await page.close().catch(() => {});
-    log(`⌛ 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    dbg(`⌛ 用时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  }
+  if (result.status === 'SUCCESS') {
+    for (const f of shots) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+    result.shots = [];
+  } else {
+    result.shots = shots;
   }
   return result;
 }
@@ -584,10 +640,10 @@ async function renewOneServer(context, url, idx, total) {
 async function waitCapSolved(page, timeout = 30000) {
   try {
     await page.getByText("You're human", { exact: false }).first().waitFor({ state: 'visible', timeout });
-    log('✅ Cap 已解算 (You\'re human)');
+    dbg('✅ Cap 已解算 (You\'re human)');
     return true;
   } catch {
-    log('ℹ️ 未探测到 Cap Solved 文案，继续');
+    dbg('ℹ️ 未探测到 Cap Solved 文案，继续');
     return false;
   }
 }
@@ -605,13 +661,13 @@ async function clickFormCapWidget(page) {
       const cap = page.locator(sel).first();
       try {
         await cap.waitFor({ state: 'visible', timeout: 3000 });
-        log(`👆 点击 cap-widget（${sel}）第 ${round + 1} 轮`);
+        dbg(`👆 点击 cap-widget（${sel}）第 ${round + 1} 轮`);
         await cap.click({ timeout: 5000 });
         await waitCapSolved(page);
         return true;
       } catch { /* 换下一个选择器 */ }
     }
-    log('⚠️ cap-widget 未解算，1s 后重试…');
+    dbg('⚠️ cap-widget 未解算，1s 后重试…');
     await sleep(1000);
   }
   return false;
@@ -631,30 +687,30 @@ async function doLogin(page) {
   log('🔑 账密登录');
   await gotoRetry(page, CFG.loginUrl, { waitUntil: 'domcontentloaded', timeout: CFG.navTimeout });
   await sleep(2500);
-  if (await isLoggedIn(page)) { log('✅ 已有有效登录态，跳过登录'); return true; }
+  if (await isLoggedIn(page)) { dbg('✅ 已有有效登录态，跳过登录'); return true; }
   try {
     // 填写用户名（#username，type=text；兼容 form 内其他候选）
     const userInput = page.locator('#username, input[name="username"], input[type="email"]').first();
     // 填写密码（#password）
     const passInput = page.locator('#password, input[type="password"]').first();
     await userInput.waitFor({ state: 'visible', timeout: 20000 });
-    log(`⌨️ 填写用户名…`);
+    dbg(`⌨️ 填写用户名…`);
     await userInput.fill(CFG.email);
-    log(`⌨️ 填写密码…`);
+    dbg(`⌨️ 填写密码…`);
     await passInput.fill(CFG.password);
     await sleep(500);
 
     // 提交前必须先解算 cap-widget（录制：0:08 点 cap → 0:14 点提交，约 6s 解算）
-    log('🛡️ 处理表单内 cap-widget…');
+    dbg('🛡️ 处理表单内 cap-widget…');
     const capOk = await clickFormCapWidget(page);
-    if (!capOk) log('⚠️ cap-widget 未确认解算，仍将尝试提交…');
+    if (!capOk) dbg('⚠️ cap-widget 未确认解算，仍将尝试提交…');
 
     // 点提交按钮（button.auth-submit-btn；兼容泛文案）
     await sleep(1000);
     const submitBtn = page.locator('button.auth-submit-btn, button[type="submit"]').first();
     try {
       await submitBtn.waitFor({ state: 'visible', timeout: 10000 });
-      log('🖱️ 点击提交按钮');
+      dbg('🖱️ 点击提交按钮');
       await submitBtn.click({ timeout: 5000 });
     } catch {
       const ok = await clickByText(page, ['Se connecter', 'Sign in', 'Log in', 'Login', 'Continue'], { timeout: 3000 });
@@ -666,7 +722,7 @@ async function doLogin(page) {
     }
 
     // 提交后等跳转离开登录页（登录成功 → /dashboard）
-    log('⏳ 等待登录跳转…');
+    dbg('⏳ 等待登录跳转…');
     const navStart = Date.now();
     let navigated = false;
     while (Date.now() - navStart < 120000) {
@@ -684,8 +740,7 @@ async function doLogin(page) {
     // 最终验证
     await sleep(2000);
     const ok = await isLoggedIn(page);
-    log(ok ? '✅ 登录成功，已到达 /dashboard' : '⚠️ 已跳转但未检测到 dashboard 文案');
-    if (ok) await safeShot(page, 'login-success.png');
+    log(ok ? '✅ 登录成功' : '⚠️ 已跳转但未检测到 dashboard 文案');
     return ok;
   } catch (e) {
     log(`❌ 登录异常: ${String(e.message).slice(0, 150)}`);
@@ -696,27 +751,35 @@ async function doLogin(page) {
 
 /* ============================== 汇报 ============================== */
 
-/** TG 报告（佬王同款 eooce 风：标题 + 状态 + 脱敏账号 + 前后到期 + IP + 北京时间） */
+/** TG 报告（eooce 风格：标题 + 状态 + 账号 + 服务器 + 前后到期 + IP + 北京时间） */
 async function reportResults(results, currentIp = '未知', skippedCount = 0) {
   results.sort((a, b) => a.idx - b.idx);
   const STATUS = { SUCCESS: '✅ 续期成功', NO_BUTTON: '❌ 未找到按钮', FAIL: '❌ 续期失败', PENDING: '⏳ 未到续期时间', UNKNOWN: '❓ 已点击待确认' };
   const ICON = { SUCCESS: '🟢', NO_BUTTON: '🟡', FAIL: '🔴', PENDING: '⏳', UNKNOWN: '❓' };
   const HIDE_DATE = new Set(['?', '-', '未读取到', '', null, undefined]);
-  if (!results.some((r) => r.status !== 'PENDING')) {
+  const showBefore = (r) => r.beforeDate || (HIDE_DATE.has(r.before) ? '未知' : r.before);
+  const showAfter = (r) => r.afterDate || (HIDE_DATE.has(r.after) ? '未知' : r.after);
+  const summary = () => {
     console.log('\n================ 汇总 ================');
-    results.forEach((r) => console.log(`${ICON[r.status] || '•'} [${r.idx}/${r.total}] ${r.id} ${r.before}${r.after ? ' ➔ ' + r.after : ''} ${r.note}`));
+    results.forEach((r) => console.log(`${ICON[r.status] || '•'} [${r.idx}/${r.total}] ${r.id} ${showBefore(r)} ➔ ${showAfter(r)} ${r.note}`));
+  };
+  if (!results.some((r) => r.status !== 'PENDING')) {
+    summary();
     log(`⏳ 全部 ${results.length} 个服务器均未到续期时间，不发送 TG 通知`);
     process.exitCode = 0;
     return;
   }
-  const lines = ['🎉 ACLClouds 续期通知', ''];
+  const lines = ['🎰 ACLClouds 续期报告', ''];
   for (const r of results) {
     lines.push(STATUS[r.status] || r.status);
-    lines.push(`👤 账号: ${maskEmail()}`);
-    lines.push(`🖥 服务器: ${r.id}`);
-    if (r.status !== 'PENDING' && !HIDE_DATE.has(r.before)) lines.push(`📅 续期前到期：${r.before}`);
-    if (r.status !== 'PENDING' && !HIDE_DATE.has(r.after)) lines.push(`📅 续期后到期：${r.after}`);
-    // 成功/未到窗口不展示内部 note；失败与待确认时保留简短原因
+    lines.push(`📧 账号: ${maskEmail()}`);
+    lines.push(`🖥 服务器: ${maskServerId(r.id)}`);
+    if (r.status !== 'PENDING') {
+      lines.push(`📅 续期前到期：${showBefore(r)}`);
+      lines.push(`📅 续期后到期：${showAfter(r)}`);
+    } else {
+      lines.push(`📅 当前到期：${showBefore(r)}`);
+    }
     if ((r.status === 'FAIL' || r.status === 'NO_BUTTON' || r.status === 'UNKNOWN') && r.note) lines.push(`📝 ${String(r.note).slice(0, 120)}`);
     lines.push('');
   }
@@ -724,8 +787,7 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
   lines.push(`🌐 续期使用IP: ${currentIp}`);
   lines.push(`🕒 续期时间：${bjTime()}`);
   await sendTelegram(lines.join('\n'));
-  console.log('\n================ 汇总 ================');
-  results.forEach((r) => console.log(`${ICON[r.status] || '•'} [${r.idx}/${r.total}] ${r.id} ${r.before}${r.after ? ' ➔ ' + r.after : ''} ${r.note}`));
+  summary();
   // 失败只走 TG 通知感知，工作流一律绿色（exit 0），避免红灯打扰
   process.exitCode = 0;
 }
@@ -744,11 +806,7 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
     process.exit(1);
   }
 
-  log('#'.repeat(64));
-  log('   ACLClouds (aclclouds.com) 自动续期  v1.0');
-  log(`   目标数: ${targets.length} | DRY_RUN: ${CFG.dryRun}`);
-  log(`   代理: ${CFG.proxyUrl || '直连'} | headless: ${CFG.headless} | 登录: ${state ? 'COOKIE_VALUE注入(可降级账密)' : '账密'}`);
-  log('#'.repeat(64));
+  log(`🚀 ACLClouds 自动续期 | 目标 ${targets.length} 个 | 代理 ${CFG.proxyUrl || '直连'} | 登录 ${state ? 'COOKIE_VALUE' : '账密'}${CFG.dryRun ? ' | DRY_RUN' : ''}`);
 
   if (!fs.existsSync(CFG.shotDir)) fs.mkdirSync(CFG.shotDir, { recursive: true });
 
@@ -764,12 +822,12 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
     // sing-box 未起好/端口残留时直接直连，不穿透脏代理
     const alive = hp ? await tcpProbe(hp.host, hp.port, 5000) : false;
     if (alive) {
-      try { launchOpts.proxy = { server: CFG.proxyUrl }; log(`🔗 代理存活: ${CFG.proxyUrl}，走代理`); } catch (e) { log(`⚠️ 代理参数无效: ${e.message}`); }
+      try { launchOpts.proxy = { server: CFG.proxyUrl }; dbg(`🔗 代理存活: ${CFG.proxyUrl}`); } catch (e) { log(`⚠️ 代理参数无效: ${e.message}`); }
     } else {
       log(`⚠️ 代理不可连(${CFG.proxyUrl})，本次直连`);
       CFG.proxyUrl = '';
     }
-  } else { log('🍭 直连模式（未配置 NODE_LINK 则 workflow 不起 sing-box）'); }
+  }
   if (CFG.channel) launchOpts.channel = CFG.channel;
 
   // API 预检：未到续期窗口的直接跳过（不开浏览器、不发通知）
@@ -781,10 +839,10 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
     const probe = await apiRenewProbe(id);
     if (probe.ok && !probe.due) {
       skipped.push({ ...t, id, expiresAt: probe.expiresAt });
-      log(`⏭️ [${t.idx}] ${id} 未到续期窗口（到期 ${probe.expiresAt}），跳过`);
+      dbg(`⏭️ [${t.idx}] ${id} 未到续期窗口（到期 ${probe.expiresAt}）`);
     } else {
       if (!probe.ok) log(`ℹ️ [${t.idx}] ${id} 预检不可用（${probe.reason}），走浏览器`);
-      toRenew.push(t);
+      toRenew.push({ ...t, id, probe });
     }
   }
   if (!toRenew.length) {
@@ -793,7 +851,7 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
   }
 
   const currentIp = await getCurrentIp();
-  log(`🎯 当前出口IP: ${currentIp}`);
+  log(`🎯 出口IP: ${currentIp}`);
 
   // 启动浏览器
   const results = [];
@@ -806,7 +864,7 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
   const first = await context.newPage();
   try {
     if (state) {
-      log('🍪 使用 COOKIE_VALUE 注入登录态访问目标页');
+      dbg('🍪 使用 COOKIE_VALUE 注入登录态访问目标页');
       await gotoRetry(first, browserTargets[0].url, { waitUntil: 'domcontentloaded', timeout: CFG.navTimeout });
       await sleep(2500);
       if (await isLoggedIn(first)) authOk = true;
@@ -823,23 +881,21 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
   } finally { await first.close().catch(() => {}); }
 
   for (const t of toRenew) {
-    try { results.push(await renewOneServer(context, t.url, t.idx, toRenew.length)); }
+    try { results.push(await renewOneServer(context, t.url, t.idx, toRenew.length, t.probe)); }
     catch (e) { log(`❌ 服务器 ${t.idx} 未捕获异常: ${e.message}`); results.push({ idx: t.idx, total: toRenew.length, url: t.url, id: serverIdOf(t.url), status: 'FAIL', before: '-', after: '-', note: e.message.slice(0, 100) }); }
     await sleep(1500);
   }
   const finalState = await context.storageState({ path: path.join(CFG.shotDir, 'storage-state-final.json') }).catch(() => null);
   await browser.close();
-  log('🏁 浏览器已关闭');
+  dbg('🏁 浏览器已关闭');
 
   if (CFG.autoUpdateState && CFG.ghToken) {
     const rw = rememberWebFromState(finalState);
     if (rw && rw !== CFG.cookieValue) {
-      log(`🔄 remember_web 已轮换，准备回写 Secret COOKIE_VALUE`);
+      dbg('🔄 remember_web 已轮换，回写 Secret COOKIE_VALUE');
       await updateGithubSecret('COOKIE_VALUE', rw);
     } else if (!rw) {
       log('⚠️ 最终登录态未找到 remember_web，跳过回写');
-    } else {
-      log('ℹ️ remember_web 未变化，无需回写');
     }
   }
 
@@ -847,6 +903,6 @@ async function reportResults(results, currentIp = '未知', skippedCount = 0) {
 })().catch(async (e) => {
   console.error('❌ 全局致命错误:', e.message);
   const ip = await getCurrentIp();
-  await sendTelegram(['🎉 ACLClouds 续期通知', '', '❌ 运行异常', `👤 账号: ${maskEmail()}`, `🌐 续期使用IP: ${ip}`, `🕒 续期时间：${bjTime()}`, `📝 ${String(e.message).slice(0, 200)}`].join('\n'));
+  await sendTelegram(['🎰 ACLClouds 续期报告', '', '❌ 运行异常', `📧 账号: ${maskEmail()}`, `📝 ${String(e.message).slice(0, 200)}`, '', `🌐 续期使用IP: ${ip}`, `🕒 续期时间：${bjTime()}`].join('\n'));
   process.exit(0); // 同上：异常（登录失败等）也只走 TG 通知，保持绿色
 });
